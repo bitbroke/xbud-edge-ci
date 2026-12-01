@@ -17,6 +17,16 @@ logger = logging.getLogger(__name__)
 import threading
 tts_active_flag = threading.Event()
 
+
+def _spoken_date(iso_date):
+    """'2026-01-16' -> 'Friday 16 January' so a wrong date is obvious when read back."""
+    try:
+        d = datetime.strptime(iso_date, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return str(iso_date)
+    return f"{d.strftime('%A')} {d.day} {d.strftime('%B')}"
+
+
 class ConvoState(Enum):
     IDLE = "idle"
     LISTENING = "listening"
@@ -28,7 +38,13 @@ class ConvoState(Enum):
     FAILED = "failed"
 
 class ConversationManager:
-    def __init__(self, db_manager: StorageManager, scheduler: ReminderScheduler, asr: ASRWorker, tts: TTSWorker, playback=None, clock=None):
+    def __init__(self, db_manager: StorageManager, scheduler: ReminderScheduler, asr: ASRWorker, tts: TTSWorker, playback=None, clock=None, nlp_mode: str = "auto",
+                 profile=None):
+        # Optional personalization.profile.UserProfile; learns from confirmed actions only.
+        self.profile = profile
+        # Diagnostics read by evaluation harnesses (e.g. xbud-edge-ci run_arm64_command_eval.py).
+        self.last_transcript = ""
+        self.last_parsed_intent = None
         self.db = db_manager
         self.scheduler = scheduler
         self.asr = asr
@@ -46,9 +62,9 @@ class ConversationManager:
         self.ttl_timer = None
         
         # Instantiate the heavy SLM model once to avoid cold-start delays on every parse
-        self.nlp_engine = NLPEngine(clock=self.clock)
-        self.last_transcript = ""
-        self.last_parsed_intent = None
+        # nlp_mode "regex" pins the deterministic release parser; "auto" keeps the
+        # historical behaviour (SLM when llama_cpp + weights load, else regex).
+        self.nlp_engine = NLPEngine(clock=self.clock, use_mock=(nlp_mode == "regex"))
         logger.info("ConversationManager initialized.")
 
     def _start_ttl(self):
@@ -59,7 +75,8 @@ class ConversationManager:
                 if self.state in [ConvoState.CLARIFYING, ConvoState.AWAITING_CONFIRMATION]:
                     self.cancel()
             except Exception:
-                pass
+                # Never let a storage error escape the timer thread.
+                logger.exception("TTL cancel failed; pending action left for DB recovery.")
         import threading
         self.ttl_timer = threading.Timer(30.0, timeout)
         # A pending conversation must never keep the application alive during
@@ -254,6 +271,36 @@ class ConversationManager:
     def _get_parser(self):
         return self.nlp_engine
 
+    def _apply_profile(self, result):
+        """Let learned habits fill AM/PM or a day-part time; never bypasses confirmation."""
+        if not self.profile:
+            return
+        try:
+            self.profile.apply(result)
+        except Exception:
+            logger.exception("Profile suggestion failed; continuing without it.")
+
+    def _profile_summary_text(self):
+        if not self.profile:
+            return "Personalization is turned off."
+        s = self.profile.summary()
+        if not s["confirmed_actions"]:
+            return "I haven't learned anything about you yet."
+        bits = [f"I've learned from {s['confirmed_actions']} confirmed requests."]
+        if s["meridiem_habits"]:
+            bits.append("Times: " + ", ".join(s["meridiem_habits"][:3]) + ".")
+        if s["daypart_habits"]:
+            bits.append("Your " + ", ".join(s["daypart_habits"][:2]) + ".")
+        return " ".join(bits)
+
+    def _learn_confirmed(self, intent, slots, original):
+        if not self.profile:
+            return
+        try:
+            self.profile.learn_confirmed(intent, slots, original)
+        except Exception:
+            logger.exception("Profile learning failed; the confirmed action is unaffected.")
+
     def _resolve_ambiguity_for_intent(self, intent: str, slots: dict) -> list:
         missing = []
         if intent == "create_note":
@@ -307,6 +354,12 @@ class ConversationManager:
             self._speak("At what time?")
         elif "end_time" in missing:
             self._speak("Until what time?")
+        elif "date_format" in ambiguous:
+            self._speak("Which date? Please say it with the month, like 11 December.")
+        elif "invalid_date" in ambiguous:
+            self._speak("That date doesn't exist. Which day?")
+        elif "ambiguous_date" in ambiguous:
+            self._speak("Which day? Please say the day or the date.")
         elif "am_pm" in ambiguous:
             self._speak("AM or PM?")
         elif "past_time" in ambiguous:
@@ -315,15 +368,16 @@ class ConversationManager:
             self._speak("Please provide more details.")
 
     def _process_new_intent(self, text: str, trusted_input: bool = True):
+        if not text:
+            self._handle_failure("Silence detected. Nothing to do.")
+            return
+
         if not trusted_input:
+            # Untrusted audio (e.g. replayed/loudspeaker) must never start an action.
             logger.warning("Untrusted input detected for new intent. Discarding without mutating active conversation.")
             self.state = ConvoState.IDLE
             return
 
-        if not text:
-            self._handle_failure("Silence detected. Nothing to do.")
-            return
-            
         parser = self._get_parser()
         result = parser.parse(text)
         self.last_parsed_intent = result["intent"]
@@ -361,9 +415,29 @@ class ConversationManager:
             self.state = ConvoState.IDLE
             return
 
+        if result["intent"] == "profile_summary":
+            self._speak(self._profile_summary_text())
+            self.state = ConvoState.IDLE
+            return
+
+        if result["intent"] in ("set_style_brief", "set_style_normal"):
+            if self.profile:
+                self.profile.set_style("brief" if result["intent"] == "set_style_brief" else "normal")
+                self._speak("Okay, I'll keep it short." if result["intent"] == "set_style_brief" else "Okay, back to normal.")
+            else:
+                self._speak("Personalization is turned off.")
+            self.state = ConvoState.IDLE
+            return
+
+        if result["intent"] == "reset_profile" and not self.profile:
+            self._speak("Personalization is turned off; there is nothing to forget.")
+            self.state = ConvoState.IDLE
+            return
+
         self.pending_action_id = f"act_{uuid.uuid4().hex[:8]}"
         self.pending_intent_data = result
-        
+        self._apply_profile(result)
+
         missing = result["missing"]
         missing.extend(self._resolve_ambiguity_for_intent(result["intent"], result["slots"]))
         
@@ -489,15 +563,23 @@ class ConversationManager:
         self.state = ConvoState.AWAITING_CONFIRMATION
         self._start_ttl()
         
+        suggested = self.pending_intent_data.get("_suggested") or []
+        hint = f" ({', '.join(suggested)})" if suggested else ""
+        brief = bool(self.profile and self.profile.style == "brief")
         if intent == "create_reminder":
             task = f" to {slots['query']}" if slots.get('query') else ""
-            self._speak(f"Confirm reminder{task} for {slots.get('date')} at {slots.get('time')}?")
+            if brief:
+                self._speak(f"Confirm: {slots.get('query') or 'reminder'}, {_spoken_date(slots.get('date'))}, {slots.get('time')}{hint}?")
+            else:
+                self._speak(f"Confirm reminder{task} for {_spoken_date(slots.get('date'))} at {slots.get('time')}{hint}?")
+        elif intent == "reset_profile":
+            self._speak("Confirm forgetting everything I have learned about you?")
         elif intent == "create_note":
             self._speak("Confirm saving this note?")
         elif intent == "update_note":
             self._speak("Confirm updating the note?")
         elif intent == "create_event":
-            self._speak(f"Confirm event from {slots.get('time')} to {slots.get('end_time')}?")
+            self._speak(f"Confirm event on {_spoken_date(slots.get('date'))} from {slots.get('time')} to {slots.get('end_time')}{hint}?")
         elif intent == "update_event":
             self._speak(f"Confirm moving event to {slots.get('time')}?")
         elif intent == "cancel_event":
@@ -657,7 +739,12 @@ class ConversationManager:
                     self._invalidate_event_reminders(cursor, target_id)
                     
             try:
+                confirmed = self.pending_intent_data
                 self.db.confirm_action(self.pending_action_id, effect_callback)
+                if confirmed["intent"] == "reset_profile" and self.profile:
+                    self.profile.reset()
+                else:
+                    self._learn_confirmed(confirmed["intent"], confirmed["slots"], confirmed.get("original", ""))
                 self._speak("Confirmed.")
                 self.state = ConvoState.IDLE
                 self.pending_action_id = None
@@ -673,6 +760,11 @@ class ConversationManager:
             self.state = ConvoState.IDLE
             
         elif result["intent"] == "correction":
+            if self.profile:
+                try:
+                    self.profile.record_correction()
+                except Exception:
+                    logger.exception("Profile correction count failed.")
             for k, v in result["slots"].items():
                 if v:
                     self.pending_intent_data["slots"][k] = v
@@ -723,6 +815,8 @@ class ConversationManager:
             self._finalize_intent_for_confirmation()
             
         else:
+            # Unrecognised reply: stay in confirmation (not TRANSCRIBING, where
+            # button presses are ignored) and re-arm the abandonment timer.
             self.state = self.previous_state
             self._start_ttl()
             self._speak("Please say yes or no.")
