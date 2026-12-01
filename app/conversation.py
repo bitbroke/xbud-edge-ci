@@ -39,9 +39,15 @@ class ConvoState(Enum):
 
 class ConversationManager:
     def __init__(self, db_manager: StorageManager, scheduler: ReminderScheduler, asr: ASRWorker, tts: TTSWorker, playback=None, clock=None, nlp_mode: str = "auto",
-                 profile=None):
+                 profile=None, speaker_verifier=None):
         # Optional personalization.profile.UserProfile; learns from confirmed actions only.
         self.profile = profile
+        # Optional audio.speaker_check.SpeakerVerifier: only the person who made a request
+        # may confirm it. None = disabled (no check).
+        self.speaker_verifier = speaker_verifier
+        self._turn_samples = None        # speech of the current turn (silence trimmed)
+        self._requester_embedding = None # voiceprint of the utterance that created the pending action
+        self._probe_buffer = []          # accumulated confirmation speech for the pending action
         # Diagnostics read by evaluation harnesses (e.g. xbud-edge-ci run_arm64_command_eval.py).
         self.last_transcript = ""
         self.last_parsed_intent = None
@@ -244,14 +250,19 @@ class ConversationManager:
                 except Exception:
                     pass
             return
-            
+
+        # Voice fingerprint of this turn, taken before a temp recording is deleted.
+        self._turn_samples = None
+        if self.speaker_verifier is not None and trusted_input and _os.path.isfile(wav_path):
+            self._turn_samples = self.speaker_verifier.load(wav_path)
+
         if is_temp:
             try:
                 import os
                 os.remove(wav_path)
             except Exception:
                 pass
-            
+
         if result['error']:
             self._handle_failure(f"ASR Error: {result['error']}")
             return
@@ -270,6 +281,44 @@ class ConversationManager:
 
     def _get_parser(self):
         return self.nlp_engine
+
+    def _speaker_may_confirm(self) -> bool:
+        """Fail-closed same-speaker gate for "yes". Returns False after handling the reply.
+
+        Unsure results ask for "yes, confirm" and APPEND the next reply to this one, so the
+        probe grows (accuracy rises sharply with speech length; see audio/speaker_check.py).
+        """
+        if self.speaker_verifier is None:
+            return True
+        import numpy as _np
+        from audio.speaker_check import MAX_PROBE_SECONDS, SR as _SR
+        if self._turn_samples is not None and len(self._turn_samples):
+            self._probe_buffer.append(self._turn_samples)
+        probe = _np.concatenate(self._probe_buffer)[-MAX_PROBE_SECONDS * _SR:] if self._probe_buffer else None
+        decision, score, seconds = self.speaker_verifier.decide(self._requester_embedding, probe)
+        self.telemetry.log_event(self.active_session_id, "speaker_check",
+                                 {"decision": decision, "probe_seconds": round(seconds, 2),
+                                  "score": None if score is None else round(score, 3)})
+        if decision == "accept":
+            self._probe_buffer = []
+            return True
+        if decision == "no_reference":
+            # The request itself could not be fingerprinted: it can never be confirmed safely.
+            self.db.cancel_action(self.pending_action_id)
+            self.pending_action_id = None
+            self.pending_intent_data = None
+            self._probe_buffer = []
+            self.state = ConvoState.IDLE
+            self._speak("I couldn't recognise the voice that asked. Please say the request again.")
+            return False
+        self.state = ConvoState.AWAITING_CONFIRMATION
+        self._start_ttl()
+        if decision == "reject":
+            self._probe_buffer = []
+            self._speak("Only the person who asked can confirm this.")
+        else:
+            self._speak("Please say: yes, confirm.")
+        return False
 
     def _apply_profile(self, result):
         """Let learned habits fill AM/PM or a day-part time; never bypasses confirmation."""
@@ -436,6 +485,9 @@ class ConversationManager:
 
         self.pending_action_id = f"act_{uuid.uuid4().hex[:8]}"
         self.pending_intent_data = result
+        self._requester_embedding = (self.speaker_verifier.embed_samples(self._turn_samples)
+                                     if self.speaker_verifier is not None else None)
+        self._probe_buffer = []
         self._apply_profile(result)
 
         missing = result["missing"]
@@ -621,6 +673,9 @@ class ConversationManager:
         result = parser.parse(text)
         self.last_parsed_intent = result["intent"]
         
+        if result["intent"] == "confirm" and not self._speaker_may_confirm():
+            return
+
         if result["intent"] == "confirm":
             self.state = ConvoState.EXECUTING
             
