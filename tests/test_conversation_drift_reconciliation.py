@@ -112,3 +112,14 @@ def test_ttl_expiry_cancel_failure_does_not_raise_in_timer(env, monkeypatch):
     # Invoke the timer body directly; it must swallow the failure rather than
     # crash the timer thread with an unhandled exception.
     timer.function()
+
+
+def test_time_only_reply_completes_clarification(env):
+    # A bare "at 5 pm" is not a request on its own, but as an answer to
+    # "At what time?" it must complete the pending reminder.
+    db_path, asr, convo = env
+    _turn(convo, asr, "remind me to call mom tomorrow")
+    assert convo.state == ConvoState.CLARIFYING
+    _turn(convo, asr, "at 5 p.m.")
+    assert convo.state == ConvoState.AWAITING_CONFIRMATION
+    assert convo.pending_intent_data["slots"]["time"] == "17:00"
